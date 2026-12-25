@@ -6,19 +6,15 @@ import {
   type MeshConfig,
   type YRoom,
 } from "@baditaflorin/mesh-common";
+import { allMatches, championOf, drawPlaces, matchBetween, type Result } from "./bracket";
 
 type Props = { room: YRoom | null; config: MeshConfig };
 
 type Participant = { name: string };
-type Match = { p1: string | null; p2: string | null; winner: string | null; round: number };
 
 const NAME_KEY = (p: string) => `${p}:displayName`;
 
-function nextPowerOfTwo(n: number) {
-  let p = 1;
-  while (p < n) p *= 2;
-  return p;
-}
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 export function Feature({ room, config }: Props) {
   if (!room) {
@@ -44,18 +40,22 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
 
   useEffect(() => {
     const ps = room.doc.getMap<Participant>("participants");
-    const ms = room.doc.getMap<Match>("matches");
+    const ds = room.doc.getMap<Array<string | null>>("draw");
+    const rs = room.doc.getMap<Result>("results");
     const cb = () => rerender((n) => n + 1);
     ps.observe(cb);
-    ms.observe(cb);
+    ds.observe(cb);
+    rs.observe(cb);
     return () => {
       ps.unobserve(cb);
-      ms.unobserve(cb);
+      ds.unobserve(cb);
+      rs.unobserve(cb);
     };
   }, [room]);
 
   const participants = room.doc.getMap<Participant>("participants");
-  const matches = room.doc.getMap<Match>("matches");
+  const draw = room.doc.getMap<Array<string | null>>("draw");
+  const results = room.doc.getMap<Result>("results");
 
   const joinTournament = () => {
     if (!name.trim()) return;
@@ -67,81 +67,25 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
   const buildBracket = () => {
     const ids = Array.from(participants.keys());
     if (ids.length < 2) return;
-    // simple shuffle by id sort + reverse
-    const order = ids.slice().sort();
-    const slots = nextPowerOfTwo(order.length);
-    const padded: Array<string | null> = order.slice();
-    while (padded.length < slots) padded.push(null);
     room.doc.transact(() => {
-      matches.forEach((_v, k) => matches.delete(k));
-      // Round 1
-      for (let i = 0; i < slots / 2; i++) {
-        const p1 = padded[i * 2] ?? null;
-        const p2 = padded[i * 2 + 1] ?? null;
-        const winner: string | null = p1 && !p2 ? p1 : !p1 && p2 ? p2 : null;
-        matches.set(`r1-${i}`, { p1, p2, winner, round: 1 });
-      }
+      results.clear();
+      // peer ids are random, so their order is the draw
+      draw.set("places", drawPlaces(ids.sort()));
     });
   };
 
-  const matchList: Array<Match & { id: string }> = [];
-  matches.forEach((m, k) => matchList.push({ ...m, id: k }));
-  matchList.sort((a, b) => a.round - b.round || a.id.localeCompare(b.id));
+  const matchList = allMatches(draw.get("places") ?? [], (id) => results.get(id));
+  const rounds = matchList[matchList.length - 1]?.round ?? 0;
+  const champion = championOf(matchList);
 
-  const reportWin = (matchId: string, winnerId: string) => {
-    const m = matches.get(matchId);
-    if (!m) return;
-    if (m.winner) return;
-    if (winnerId !== m.p1 && winnerId !== m.p2) return;
-    room.doc.transact(() => {
-      matches.set(matchId, { ...m, winner: winnerId });
-      // Advance: find or create next round match
-      const m_idx = parseInt(matchId.split("-")[1] ?? "0", 10);
-      const nextRound = m.round + 1;
-      const nextIdx = Math.floor(m_idx / 2);
-      const nextKey = `r${nextRound}-${nextIdx}`;
-      const slot: "p1" | "p2" = m_idx % 2 === 0 ? "p1" : "p2";
-      const existing = matches.get(nextKey) ?? {
-        p1: null,
-        p2: null,
-        winner: null,
-        round: nextRound,
-      };
-      const updated = { ...existing, [slot]: winnerId };
-      // auto-advance byes
-      if (updated.p1 && !updated.p2 && countRound(nextRound) <= 1) updated.winner = updated.p1;
-      matches.set(nextKey, updated);
-    });
-  };
-
-  function countRound(round: number) {
-    let n = 0;
-    matches.forEach((m) => {
-      if (m.round === round) n++;
-    });
-    return n;
-  }
-
+  // When you scan an opponent's QR, you say that you beat them. The last scan
+  // counts, so a wrong result is corrected in the same way.
   const scanResult = (otherId: string) => {
-    // when you scan an opponent's QR, find the open match between you and them
-    const pending = matchList.find(
-      (m) =>
-        !m.winner &&
-        ((m.p1 === room.peerId && m.p2 === otherId) || (m.p2 === room.peerId && m.p1 === otherId)),
-    );
-    if (pending) reportWin(pending.id, room.peerId);
+    const m = matchBetween(matchList, room.peerId, otherId);
+    if (m) results.set(m.id, { winner: room.peerId, loser: otherId });
   };
 
-  const champion = (() => {
-    let maxR = 0;
-    matchList.forEach((m) => {
-      if (m.winner && m.round > maxR) maxR = m.round;
-    });
-    const finalMatch = matchList.find(
-      (m) => m.round === maxR && m.winner && countRound(maxR) === 1,
-    );
-    return finalMatch?.winner ?? null;
-  })();
+  const nameOf = (id: string | null) => (id ? (participants.get(id)?.name ?? id.slice(0, 6)) : "—");
 
   const myPayload = makeScanPayload(room.roomId, room.peerId, name.trim() || "anon");
 
@@ -150,8 +94,13 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
       <header>
         <h1>bracket</h1>
         <p className="viral-status">
-          {participants.size} entrants · {matchList.length} matches ·{" "}
-          {champion ? `🏆 ${participants.get(champion)?.name ?? "?"}` : "in progress"}
+          {count(participants.size, "entrant", "entrants")} ·{" "}
+          {count(matchList.filter((m) => !m.bye).length, "match", "matches")} ·{" "}
+          {champion
+            ? `🏆 ${nameOf(champion)}`
+            : matchList.length > 0
+              ? "in progress"
+              : "not started"}
         </p>
       </header>
 
@@ -200,24 +149,36 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
         {matchList.length === 0 ? (
           <p className="viral-empty">click "build bracket" to seed round 1</p>
         ) : (
-          <ul className="br-list">
-            {matchList.map((m) => {
-              const p1n = m.p1 ? (participants.get(m.p1)?.name ?? m.p1.slice(0, 6)) : "—";
-              const p2n = m.p2 ? (participants.get(m.p2)?.name ?? m.p2.slice(0, 6)) : "—";
-              const isMine = m.p1 === room.peerId || m.p2 === room.peerId;
-              return (
-                <li key={m.id} className={isMine ? "is-mine" : ""}>
-                  <span className="br-round">R{m.round}</span>
-                  <span className={m.winner === m.p1 ? "is-winner" : ""}>{p1n}</span>
-                  <span className="br-vs">vs</span>
-                  <span className={m.winner === m.p2 ? "is-winner" : ""}>{p2n}</span>
-                  {m.winner && (
-                    <span className="br-result">→ {participants.get(m.winner)?.name ?? "?"}</span>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+          <>
+            <ul className="br-list">
+              {matchList.map((m) => {
+                const isMine = m.p1 === room.peerId || m.p2 === room.peerId;
+                return (
+                  <li key={m.id} className={isMine ? "is-mine" : ""}>
+                    <span className="br-round">{m.round === rounds ? "final" : `R${m.round}`}</span>
+                    {m.bye ? (
+                      <span>{nameOf(m.p1)} has no opponent and goes on</span>
+                    ) : (
+                      <>
+                        <span className={m.winner && m.winner === m.p1 ? "is-winner" : ""}>
+                          {nameOf(m.p1)}
+                        </span>
+                        <span className="br-vs">vs</span>
+                        <span className={m.winner && m.winner === m.p2 ? "is-winner" : ""}>
+                          {nameOf(m.p2)}
+                        </span>
+                        {m.winner && <span className="br-result">→ {nameOf(m.winner)}</span>}
+                      </>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="br-hint">
+              Wrong result? The one who really won scans the other one&apos;s QR. The last scan
+              counts.
+            </p>
+          </>
         )}
       </section>
     </div>

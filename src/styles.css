@@ -50,3 +50,28 @@ body,
   margin-left: auto;
   opacity: 0.85;
 }
+.br-list li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.br-list li .br-round,
+.br-list li .br-vs {
+  flex: none;
+}
+.br-hint {
+  margin: 0.6rem 0 0;
+  font-size: 0.85rem;
+  opacity: 0.7;
+}
+
+/* The page grows with its content, so the line with "source" comes after the
+ * last thing on it and not across the middle of a long list. */
+.mesh-shell-theme,
+.mesh-app-root,
+.mesh-app-content {
+  height: auto;
+}
+.mesh-app-root {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
